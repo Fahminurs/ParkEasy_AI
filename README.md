@@ -32,6 +32,7 @@ Mesin **ANPR (Automatic Number Plate Recognition)** dan server pengontrol gerban
 ├── crop_spesial.py      # Perspektif transform, preprocessing & koreksi plat ID
 ├── supabase_client.py   # Koneksi database & storage Supabase
 ├── config.py            # Konfigurasi port COM, kamera, Supabase & server
+├── models/best.pt       # Model YOLO26s deteksi plat nomor Indonesia
 └── run_gate_server.bat  # Launcher cepat (Windows)
 ```
 
@@ -45,7 +46,7 @@ Mesin **ANPR (Automatic Number Plate Recognition)** dan server pengontrol gerban
    venv_yolo_ocr\Scripts\activate
    pip install fastapi uvicorn opencv-python numpy ultralytics paddlepaddle paddleocr pyserial requests python-multipart
    ```
-2. Sesuaikan port COM ESP32, index kamera, dan kredensial di `config.py`, serta path model `best.pt` di `crop_spesial.py`.
+2. Sesuaikan port COM ESP32, index kamera, dan kredensial di `config.py` *(model `models/best.pt` sudah siap pakai langsung)*.
 3. Jalankan server:
    ```bash
    python gate_server.py

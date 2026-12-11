@@ -1,3 +1,4 @@
+import os
 import cv2
 import numpy as np
 from ultralytics import YOLO
@@ -446,7 +447,8 @@ def correct_plate_indonesia(text):
 # ========================
 # LOAD MODEL YOLO
 # ========================
-model = YOLO(r"D:\Skripsi\Model\Yolo 26 _ V3 Fixed\plat_yolo26s_v6\weights\best.pt")
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "best.pt")
+model = YOLO(MODEL_PATH)
 
 # ========================
 # LOAD OCR

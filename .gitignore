@@ -29,8 +29,9 @@ Thumbs.db
 *.swp
 *.swo
 
-# Model weights (too large for git)
+# Model weights (kecuali model utama di models/best.pt)
 *.pt
+!models/best.pt
 *.onnx
 
 # Byte-compiled / optimized
