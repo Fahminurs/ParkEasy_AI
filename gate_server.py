@@ -20,6 +20,7 @@ import time
 from datetime import datetime
 
 import cv2
+import numpy as np
 import serial
 import uvicorn
 from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
@@ -40,7 +41,8 @@ from supabase_client import (
     calculate_bill,
     update_parking_slot,
     update_session_photos,
-    update_session_exit
+    update_session_exit,
+    is_parking_full
 )
 from anpr_service import run_anpr_on_image
 
@@ -59,7 +61,48 @@ app.add_middleware(
 ser = None
 cap_masuk = None
 cap_keluar = None
+cap_masuk_lock = threading.Lock()
+cap_keluar_lock = threading.Lock()
 running = True
+
+def get_cap_lock(gate: str) -> threading.Lock:
+    """cv2.VideoCapture.read() tidak aman dipanggil dari >1 thread bersamaan pada objek yang
+    sama — lock ini dipakai bersama oleh capture loop, health-check, dan foto darurat."""
+    return cap_masuk_lock if gate == "MASUK" else cap_keluar_lock
+
+
+# ── Buffer frame kamera (dipisah dari thread pool FastAPI) ─────────────────
+# PENTING: kalau driver webcam macet (misal setelah kabel USB dicabut-colok
+# berkali-kali), cv2.VideoCapture.read()/isOpened() bisa HANG selamanya di level
+# driver — Python tidak bisa membatalkan panggilan native yang macet itu.
+# Kalau baca kamera dilakukan langsung di endpoint HTTP (yang dijalankan lewat
+# thread pool FastAPI), 1 kamera yang macet bisa menghabiskan semua worker thread
+# sehingga endpoint LAIN yang tidak berhubungan (/status, /system/reset, dst) ikut
+# ngehang. Makanya baca kamera HANYA dilakukan di thread khusus (camera_capture_loop)
+# yang berjalan terus di background; endpoint HTTP cuma baca frame terakhir dari
+# buffer ini — jadi walau 1 kamera macet total, endpoint lain tetap responsif.
+_camera_frame_buffer_lock = threading.Lock()
+_camera_last_frame = {"MASUK": None, "KELUAR": None}
+_camera_last_frame_ts = {"MASUK": 0.0, "KELUAR": 0.0}
+CAMERA_STALE_SECONDS = 5.0  # tidak ada frame baru > 5 detik -> anggap kamera itu mati
+
+
+def set_latest_frame(gate: str, frame_bytes: bytes | None):
+    with _camera_frame_buffer_lock:
+        _camera_last_frame[gate] = frame_bytes
+        _camera_last_frame_ts[gate] = time.time()
+
+
+def get_latest_frame(gate: str) -> bytes | None:
+    with _camera_frame_buffer_lock:
+        if (time.time() - _camera_last_frame_ts[gate]) > CAMERA_STALE_SECONDS:
+            return None  # frame terlalu basi, anggap tidak ada stream
+        return _camera_last_frame[gate]
+
+
+def is_camera_fresh(gate: str) -> bool:
+    with _camera_frame_buffer_lock:
+        return (time.time() - _camera_last_frame_ts[gate]) < CAMERA_STALE_SECONDS
 
 is_processing_masuk = False
 is_processing_keluar = False
@@ -73,6 +116,11 @@ recent_gate_events_lock = threading.Lock()
 
 distance_masuk = 0.0
 distance_keluar = 0.0
+
+# Status kapasitas parkir yang terakhir dikirim ke ESP32 (untuk LCD gerbang masuk).
+# Dipakai supaya UART "STATUS:PARKIR_PENUH/TERSEDIA" hanya dikirim saat statusnya
+# benar-benar berubah, bukan berulang setiap kali sensor slot melapor.
+parkir_penuh_state = False
 
 # Sensor status yang dikirim ke web
 sensor_state = {
@@ -96,6 +144,10 @@ sensor_state = {
         {"name": "VL53L1X - Slot A1", "value": "Terhubung", "unit": "", "status": "ok"},
         {"name": "VL53L1X - Slot A2", "value": "Terhubung", "unit": "", "status": "ok"},
         {"name": "VL53L1X - Slot B1", "value": "Terhubung", "unit": "", "status": "ok"},
+    ]},
+    "camera": {"status": "ok", "units": [
+        {"name": "Kamera Masuk",  "value": "Terhubung", "unit": "", "status": "ok"},
+        {"name": "Kamera Keluar", "value": "Terhubung", "unit": "", "status": "ok"},
     ]},
 }
 
@@ -192,21 +244,20 @@ def encode_frame_to_b64(frame, quality: int = 85) -> str:
 
 
 def capture_manual_photos(gate: str, plate: str):
-    """Ambil foto terkini dari kamera gerbang untuk mode darurat."""
-    global cap_masuk, cap_keluar, pending_photos_masuk, pending_photos_keluar
+    """Ambil foto terkini dari kamera gerbang untuk mode darurat.
 
-    camera = cap_masuk if gate == 'MASUK' else cap_keluar
-    if not camera or not camera.isOpened():
+    Diambil dari buffer frame terakhir milik camera_capture_loop (BUKAN baca cv2
+    langsung) — supaya endpoint /manual/open tidak ikut macet kalau device kamera
+    sedang wedge/tidak merespons.
+    """
+    global pending_photos_masuk, pending_photos_keluar
+
+    frame_bytes = get_latest_frame(gate)
+    if frame_bytes is None:
         log_broadcast(f'[WARN] Kamera {gate.lower()} tidak aktif, foto darurat untuk {plate} dilewati.', 'warn')
         return
 
-    frame = None
-    for _ in range(3):
-        ret, latest_frame = camera.read()
-        if ret and latest_frame is not None:
-            frame = latest_frame
-            break
-        time.sleep(0.1)
+    frame = cv2.imdecode(np.frombuffer(frame_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     if frame is None:
         log_broadcast(f'[WARN] Gagal mengambil foto darurat dari kamera {gate.lower()} untuk {plate}.', 'warn')
@@ -272,6 +323,206 @@ def restart_gate_server_process():
     os.execv(python_exe, [python_exe, script_path])
 
 
+# Nama device yang TIDAK BOLEH pernah dipakai jadi kamera gerbang: webcam bawaan
+# laptop dan kamera virtual (OBS, dll). Dicek dari nama asli device via DirectShow,
+# bukan cuma index — supaya tidak salah buka biarpun index bergeser setelah reboot/replug.
+CAMERA_BLOCKED_KEYWORDS = ("integrated", "built-in", "built in", "internal", "virtual")
+
+
+def list_camera_devices() -> list[tuple[int, str]]:
+    """Enumerasi semua device kamera via DirectShow: [(index, nama), ...]."""
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        return list(enumerate(FilterGraph().get_input_devices()))
+    except Exception as e:
+        print(f"[WARN] Gagal enumerasi device kamera (pygrabber tidak tersedia?): {e}")
+        return []
+
+
+def get_camera_device_name(camera_index: int) -> str | None:
+    for idx, name in list_camera_devices():
+        if idx == camera_index:
+            return name
+    return None
+
+
+def open_camera(camera_index: int, gate: str = ""):
+    """Buka 1 device kamera pada index yang SUDAH ditentukan (tanpa fallback ke index lain,
+    karena index lain bisa jadi device yang salah/tidak terkait dan menghasilkan
+    stream duplikat atau gambar acak/noise). Frame divalidasi benar-benar bisa dibaca.
+
+    Sebelum dibuka, nama device dicek dulu — kalau ternyata webcam bawaan laptop atau
+    kamera virtual (bukan webcam eksternal gerbang), kamera ini DIBLOKIR dan tidak
+    pernah dibuka sama sekali, apa pun isi config.py-nya.
+    """
+    label = gate.lower() or f"index {camera_index}"
+    device_name = get_camera_device_name(camera_index)
+    if device_name and any(kw in device_name.lower() for kw in CAMERA_BLOCKED_KEYWORDS):
+        print(
+            f"[ERROR] Kamera {label} (index {camera_index}) = '{device_name}' — ini webcam "
+            "bawaan laptop / kamera virtual, BUKAN webcam eksternal gerbang. Dilewati, tidak dibuka."
+        )
+        return None
+
+    candidate = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    if candidate.isOpened():
+        ok_frame, _ = candidate.read()
+        if ok_frame:
+            return candidate
+    candidate.release()
+    return None
+
+
+def set_camera_sensor_status(gate: str, ok: bool):
+    """Update sensor_state['camera'] & broadcast hanya jika statusnya berubah."""
+    idx = 0 if gate == "MASUK" else 1
+    unit = sensor_state["camera"]["units"][idx]
+    new_status = "ok" if ok else "error"
+    if unit["status"] == new_status:
+        return
+    unit["status"] = new_status
+    unit["value"] = "Terhubung" if ok else "Terputus"
+    sensor_state["camera"]["status"] = (
+        "ok" if all(u["status"] == "ok" for u in sensor_state["camera"]["units"]) else "error"
+    )
+    broadcast_sensors()
+
+
+def restart_camera(gate: str) -> tuple[bool, str]:
+    """Release lalu buka ulang VideoCapture 1 kamera saja (tanpa restart ESP32/serial/kamera lain).
+
+    Port USB kamera keluar diketahui sensitif (gampang lepas-sambung sedikit saja), jadi
+    reopen dicoba beberapa kali dengan jeda agar Windows sempat mengenali ulang device-nya.
+
+    Returns:
+        (berhasil, pesan) — pesan selalu diisi agar bisa ditampilkan ke user.
+    """
+    global cap_masuk, cap_keluar
+    gate = (gate or "").strip().upper()
+    if gate not in {"MASUK", "KELUAR"}:
+        raise ValueError("Gate tidak valid. Gunakan MASUK atau KELUAR.")
+
+    camera_index = CAMERA_INDEX_MASUK if gate == "MASUK" else CAMERA_INDEX_KELUAR
+    lock = get_cap_lock(gate)
+
+    # Pakai timeout, BUKAN `with lock:` — kalau camera_capture_loop sedang macet total
+    # di tengah cv2.VideoCapture.read() (device driver wedge), lock itu tidak akan
+    # pernah dilepas. Endpoint /camera/restart dipanggil dari request HTTP, jadi kalau
+    # sampai nunggu lock tanpa batas waktu, worker thread FastAPI ikut ke-block selamanya
+    # dan bisa menghabiskan thread pool (persis masalah yang bikin /system/reset ikut hang).
+    if not lock.acquire(timeout=3.0):
+        return False, (
+            f"Kamera {gate.lower()} sedang macet total (device driver tidak merespons). "
+            "Restart gate_server diperlukan untuk memulihkannya."
+        )
+
+    try:
+        old_cap = cap_masuk if gate == "MASUK" else cap_keluar
+        try:
+            if old_cap and old_cap.isOpened():
+                old_cap.release()
+        except Exception:
+            pass
+
+        new_cap = None
+        attempts = 4
+        for attempt in range(attempts):
+            time.sleep(0.5)  # jeda agar OS melepas & mengenali ulang device USB
+            new_cap = open_camera(camera_index, gate)
+            if new_cap:
+                break
+
+        if gate == "MASUK":
+            cap_masuk = new_cap
+        else:
+            cap_keluar = new_cap
+    finally:
+        lock.release()
+
+    set_camera_sensor_status(gate, bool(new_cap))
+
+    if new_cap:
+        return True, f"Kamera {gate.lower()} berhasil direfresh."
+    return False, (
+        f"Kamera {gate.lower()} tidak merespons setelah {attempts}x percobaan. "
+        "Cek koneksi kabel USB kamera tersebut."
+    )
+
+
+CAMERA_HEALTHCHECK_INTERVAL = 3.0  # detik, samakan dengan pola reconnect TOF di ESP32
+CAMERA_CAPTURE_INTERVAL = 0.033  # ~30 fps
+
+
+def camera_capture_loop(gate: str):
+    """Satu-satunya thread yang boleh memanggil cv2.VideoCapture.read() untuk gate ini.
+
+    Berjalan terus di background, menulis frame JPEG terbaru ke buffer bersama.
+    Kalau device driver-nya wedge, HANYA thread ini yang ikut macet — endpoint HTTP
+    (stream, /status, /system/reset, dst) tidak pernah menyentuh cv2 secara langsung
+    lagi, jadi tidak akan ikut ke-block walau kamera ini benar-benar tidak merespons.
+    """
+    lock = get_cap_lock(gate)
+    while running:
+        cap = cap_masuk if gate == "MASUK" else cap_keluar
+        frame_bytes = None
+        if cap and cap.isOpened():
+            try:
+                with lock:
+                    ret, raw = cap.read()
+                if ret:
+                    ok, buf = cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    if ok:
+                        frame_bytes = buf.tobytes()
+            except Exception:
+                frame_bytes = None
+        if frame_bytes is not None:
+            set_latest_frame(gate, frame_bytes)
+        time.sleep(CAMERA_CAPTURE_INTERVAL)
+
+
+def camera_health_loop():
+    """Thread background: pantau kesegaran frame tiap kamera (bukan baca cv2 langsung —
+    itu tugas camera_capture_loop) & auto-reconnect jika device kembali terpasang,
+    supaya tidak perlu klik tombol refresh manual saat kabel USB sempat lepas."""
+    global cap_masuk, cap_keluar
+
+    while running:
+        time.sleep(CAMERA_HEALTHCHECK_INTERVAL)
+
+        for gate in ("MASUK", "KELUAR"):
+            camera_index = CAMERA_INDEX_MASUK if gate == "MASUK" else CAMERA_INDEX_KELUAR
+
+            if is_camera_fresh(gate):
+                set_camera_sensor_status(gate, True)
+                continue
+
+            # Frame terakhir sudah basi -> anggap kamera mati, coba reconnect.
+            # Pakai timeout supaya kalau capture_loop lagi macet total memegang lock
+            # ini, health-check untuk kamera SATUNYA tetap bisa lanjut jalan tiap siklus.
+            lock = get_cap_lock(gate)
+            if not lock.acquire(timeout=2.0):
+                set_camera_sensor_status(gate, False)
+                continue
+
+            try:
+                cap = cap_masuk if gate == "MASUK" else cap_keluar
+                try:
+                    if cap:
+                        cap.release()
+                except Exception:
+                    pass
+
+                new_cap = open_camera(camera_index, gate)
+                if gate == "MASUK":
+                    cap_masuk = new_cap
+                else:
+                    cap_keluar = new_cap
+            finally:
+                lock.release()
+
+            set_camera_sensor_status(gate, bool(new_cap))
+
+
 def schedule_full_system_reset():
     """Reset ESP32 lalu restart ulang gate server di Laptop."""
     def worker():
@@ -333,6 +584,31 @@ def send_uart(command: str):
             log_broadcast(f"-> ESP32: {command}", "uart")
         except Exception as e:
             log_broadcast(f"[ERROR] UART Error: {e}", "error")
+
+# ── Sinkronisasi Status Parkir Penuh ke LCD Gerbang Masuk ─────────────────
+def sync_parkir_penuh_status():
+    """Cek kapasitas parkir ke Supabase, lalu beri tahu ESP32 lewat UART agar
+    LCD gerbang masuk menampilkan "PARKIR PENUH!" — tapi HANYA kirim UART kalau
+    statusnya berubah dari sebelumnya, supaya tidak mengganggu animasi LCD yang
+    sedang berjalan tiap kali ada update sensor slot."""
+    global parkir_penuh_state
+    try:
+        full = is_parking_full()
+    except Exception as e:
+        log_broadcast(f"[WARN] Gagal cek kapasitas parkir: {e}", "warn")
+        return
+
+    if full == parkir_penuh_state:
+        return
+
+    parkir_penuh_state = full
+    if full:
+        log_broadcast("[INFO] Parkir penuh — gerbang masuk akan menolak kendaraan baru.", "warn")
+        send_uart("STATUS:PARKIR_PENUH")
+    else:
+        log_broadcast("[INFO] Parkir tersedia kembali — gerbang masuk normal.", "ok")
+        send_uart("STATUS:PARKIR_TERSEDIA")
+
 
 def esp32_log_level(line: str) -> str:
     """Deteksi level log otomatis dari isi pesan ESP32."""
@@ -503,6 +779,22 @@ def proses_masuk_auto():
 
     def db_task():
         time.sleep(1)
+
+        # Cek kapasitas parkir DULU, sebelum kamera/OCR dijalankan — kalau sudah
+        # penuh, tidak ada gunanya scan plat karena palang tidak akan dibuka.
+        try:
+            parkir_penuh = is_parking_full()
+        except Exception as e:
+            log_broadcast(f"[ERROR] [Masuk] Gagal cek kapasitas parkir: {e}", "error")
+            send_uart("MASUK:GAGAL|-|Error Database!      ")
+            threading.Thread(target=finish_task, daemon=True).start()
+            return
+
+        if parkir_penuh:
+            log_broadcast("[WARN] [Masuk] Parkir penuh, kendaraan ditolak sebelum scan plat.", "warn")
+            send_uart("MASUK:PENUH")
+            threading.Thread(target=finish_task, daemon=True).start()
+            return
 
         if not cap_masuk or not cap_masuk.isOpened():
             log_broadcast("[ERROR] [Masuk] Kamera tidak aktif.", "error")
@@ -913,8 +1205,12 @@ def uart_listener():
 
                         def update_db(sc, st):
                             try:
-                                update_parking_slot(sc, st)
-                                log_broadcast(f"[OK] DB Update: Slot {sc} {st}", "ok")
+                                updated = update_parking_slot(sc, st)
+                                if updated:
+                                    log_broadcast(f"[OK] DB Update: Slot {sc} {st}", "ok")
+                                    sync_parkir_penuh_status()
+                                else:
+                                    log_broadcast(f"[SKIP] Slot {sc} sedang PERBAIKAN, update sensor diabaikan", "warn")
                             except Exception as e:
                                 log_broadcast(f"[ERROR] DB Error: {e}", "error")
                         threading.Thread(target=update_db, args=(slot_code, status), daemon=True).start()
@@ -1034,32 +1330,33 @@ def uart_listener():
         time.sleep(0.01)
 
 # â"€â"€ MJPEG Camera Stream â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-def generate_frames(cap: cv2.VideoCapture):
+def generate_frames(gate: str):
+    """HANYA baca dari buffer frame terakhir (diisi oleh camera_capture_loop) — tidak
+    pernah memanggil cv2 secara langsung di sini. Ini penting: endpoint ini dijalankan
+    lewat thread pool FastAPI, jadi kalau device kameranya wedge, generator ini tidak
+    boleh ikut nge-block (baca buffer selalu instan, tidak pernah menunggu hardware)."""
     while running:
-        if cap and cap.isOpened():
-            ret, frame = cap.read()
-            if ret:
-                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                if ok:
-                    yield (
-                        b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n\r\n" +
-                        buf.tobytes() +
-                        b"\r\n"
-                    )
+        frame_bytes = get_latest_frame(gate)
+        if frame_bytes is not None:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" +
+                frame_bytes +
+                b"\r\n"
+            )
         time.sleep(0.033)  # ~30 fps
 
 @app.get("/stream/masuk")
 def stream_masuk():
     return StreamingResponse(
-        generate_frames(cap_masuk),
+        generate_frames("MASUK"),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
 
 @app.get("/stream/keluar")
 def stream_keluar():
     return StreamingResponse(
-        generate_frames(cap_keluar),
+        generate_frames("KELUAR"),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
 
@@ -1074,6 +1371,20 @@ def manual_open(payload: dict = Body(...)):
         "gate": (gate or "").strip().upper(),
         "plate": format_plate((plate or "").strip().upper()),
     }
+
+@app.post("/camera/restart")
+def camera_restart(payload: dict = Body(...)):
+    gate = (payload.get("gate") or "").strip().upper()
+    try:
+        ok, message = restart_camera(gate)
+    except ValueError as e:
+        return {"ok": False, "message": str(e)}
+    except Exception as e:
+        log_broadcast(f"[ERROR] Gagal merefresh kamera {gate.lower()}: {e}", "error")
+        return {"ok": False, "message": str(e)}
+
+    log_broadcast(f"[{'OK' if ok else 'WARN'}] {message}", "ok" if ok else "warn")
+    return {"ok": ok, "gate": gate, "message": message}
 
 @app.post("/system/reset")
 def system_reset(payload: dict = Body(None)):
@@ -1092,11 +1403,13 @@ def system_reset(payload: dict = Body(None)):
 
 @app.get("/status")
 def status():
+    # Pakai kesegaran buffer frame (bukan cap.isOpened() langsung) supaya endpoint ini
+    # konsisten tidak pernah menyentuh cv2 dari thread pool FastAPI.
     return {
         "ok": True,
         "serial": ser.is_open if ser else False,
-        "cam_masuk": cap_masuk.isOpened() if cap_masuk else False,
-        "cam_keluar": cap_keluar.isOpened() if cap_keluar else False,
+        "cam_masuk": is_camera_fresh("MASUK"),
+        "cam_keluar": is_camera_fresh("KELUAR"),
     }
 
 # â"€â"€ WebSocket Endpoint â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
@@ -1123,22 +1436,47 @@ async def startup():
 
     _loop = asyncio.get_running_loop()
 
-    # Init Kamera
-    cap_masuk = cv2.VideoCapture(CAMERA_INDEX_MASUK, cv2.CAP_DSHOW)
-    if not cap_masuk.isOpened():
-        print(f"[WARN] Kamera Masuk (index {CAMERA_INDEX_MASUK}) tidak ditemukan, fallback ke 1")
-        cap_masuk = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+    # Log daftar semua device kamera yang terdeteksi Windows, supaya index di config.py
+    # gampang dicocokkan/dicek manual kalau ada masalah salah kamera.
+    detected_devices = list_camera_devices()
+    if detected_devices:
+        print("[INFO] Device kamera terdeteksi:")
+        for idx, name in detected_devices:
+            print(f"         index {idx}: {name}")
 
-    cap_keluar = cv2.VideoCapture(CAMERA_INDEX_KELUAR, cv2.CAP_DSHOW)
-    if not cap_keluar.isOpened():
-        print(f"[WARN] Kamera Keluar (index {CAMERA_INDEX_KELUAR}) tidak ditemukan, fallback ke 1")
-        cap_keluar = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+    # Init Kamera — tiap kamera HANYA dibuka di index yang dikonfigurasikan untuknya,
+    # dan nama device-nya divalidasi supaya TIDAK PERNAH membuka webcam bawaan laptop
+    # atau kamera virtual walau index-nya kebetulan cocok di config.py.
+    # (Tidak fallback ke index lain juga: fallback ke index bebas bisa kebuka device
+    # yang salah / kamera yang sama dua kali / device virtual — makanya sempat muncul
+    # stream duplikat & noise.)
+    cap_masuk = open_camera(CAMERA_INDEX_MASUK, "MASUK")
+    if not cap_masuk:
+        print(f"[WARN] Kamera Masuk (index {CAMERA_INDEX_MASUK}) tidak ditemukan/diblokir.")
+        set_camera_sensor_status("MASUK", False)
+
+    cap_keluar = open_camera(CAMERA_INDEX_KELUAR, "KELUAR")
+    if not cap_keluar:
+        print(f"[WARN] Kamera Keluar (index {CAMERA_INDEX_KELUAR}) tidak ditemukan/diblokir.")
+        set_camera_sensor_status("KELUAR", False)
+
+    # Thread khusus pembaca frame tiap kamera (satu-satunya pemanggil cv2.VideoCapture.read())
+    threading.Thread(target=camera_capture_loop, args=("MASUK",), daemon=True).start()
+    threading.Thread(target=camera_capture_loop, args=("KELUAR",), daemon=True).start()
+
+    # Thread pemantau kesehatan kamera (auto-reconnect saat USB dicolok ulang)
+    threading.Thread(target=camera_health_loop, daemon=True).start()
 
     # Init Serial
     try:
         ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=SERIAL_TIMEOUT)
         print(f"[OK] Serial terhubung di {SERIAL_PORT}")
         log_broadcast(f"Sistem terhubung ke {SERIAL_PORT}. Menunggu deteksi kendaraan...", "ok")
+
+        def initial_parkir_penuh_sync():
+            time.sleep(3)  # beri waktu ESP32 selesai boot & lcd_init sebelum kirim status awal
+            sync_parkir_penuh_status()
+        threading.Thread(target=initial_parkir_penuh_sync, daemon=True).start()
     except serial.SerialException as e:
         print(f"[ERROR] Gagal buka serial: {e}")
         log_broadcast(f"[ERROR] Gagal buka serial {SERIAL_PORT}: {e}", "error")

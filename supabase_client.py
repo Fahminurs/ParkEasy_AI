@@ -184,18 +184,57 @@ def calculate_bill(entry_time_str: str) -> tuple[int, int, int]:
     now_dt   = datetime.now(timezone.utc)
     delta    = now_dt - entry_dt
     total_minutes = int(delta.total_seconds() / 60)
+    if total_minutes < 0:
+        total_minutes = 0  # jaga-jaga jika jam sistem sempat mundur/resync
     duration_hours_ceil = math.ceil(total_minutes / 60) or 1  # minimal 1 jam
     price_per_hour = get_price_per_hour()
     total_price = duration_hours_ceil * price_per_hour
     return total_minutes, duration_hours_ceil, total_price
 
 
-def update_parking_slot(slot_code: str, status: str):
+def get_slot_status_counts() -> dict:
+    """
+    Hitung jumlah slot parkir berdasarkan status (TERSEDIA/DITEMPATI/PERBAIKAN).
+    Dipakai untuk mengecek apakah kapasitas parkir sudah penuh.
+    """
+    rows = _get("parking_slots", params={"select": "status"})
+    counts = {"total": len(rows), "TERSEDIA": 0, "DITEMPATI": 0, "PERBAIKAN": 0}
+    for row in rows:
+        status = row.get("status")
+        if status in counts:
+            counts[status] += 1
+    return counts
+
+
+def is_parking_full() -> bool:
+    """
+    Parkir dianggap penuh jika tidak ada satu pun slot berstatus TERSEDIA
+    (semua slot DITEMPATI dan/atau sedang PERBAIKAN).
+
+    Jika data slot tidak ditemukan sama sekali, jangan anggap penuh (gerbang
+    tetap berfungsi normal) — lebih aman daripada memblokir semua kendaraan
+    hanya karena tabel parking_slots kosong/belum ter-seed.
+    """
+    counts = get_slot_status_counts()
+    if counts["total"] == 0:
+        return False
+    return counts["TERSEDIA"] == 0
+
+
+def update_parking_slot(slot_code: str, status: str) -> bool:
     """
     Update status slot parkir berdasarkan data TOF (TERSEDIA / DITEMPATI).
+
+    Slot yang sedang berstatus PERBAIKAN (di-set manual dari web dashboard)
+    tidak boleh ditimpa oleh pembacaan sensor TOF. Filter `status=neq.PERBAIKAN`
+    membuat PATCH ini hanya berlaku jika slot TIDAK sedang dalam perbaikan.
+
+    Returns:
+        True jika slot ter-update, False jika slot sedang PERBAIKAN (dilewati).
     """
     body = {"status": status}
-    url = f"{SUPABASE_URL}/rest/v1/parking_slots?slot_code=eq.{slot_code}"
+    url = f"{SUPABASE_URL}/rest/v1/parking_slots?slot_code=eq.{slot_code}&status=neq.PERBAIKAN"
     resp = requests.patch(url, headers=_headers(), json=body, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
+    return len(resp.json()) > 0
 

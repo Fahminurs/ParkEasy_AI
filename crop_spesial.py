@@ -446,7 +446,7 @@ def correct_plate_indonesia(text):
 # ========================
 # LOAD MODEL YOLO
 # ========================
-model = YOLO(r"D:\AI\Number_Plate_internasional + Paddle OCR\train\weights\best.pt")
+model = YOLO(r"D:\Skripsi\Model\Yolo 26 _ V3 Fixed\plat_yolo26s_v6\weights\best.pt")
 
 # ========================
 # LOAD OCR
