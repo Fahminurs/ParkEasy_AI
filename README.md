@@ -32,7 +32,7 @@ Mesin **ANPR (Automatic Number Plate Recognition)** dan server pengontrol gerban
 ├── crop_spesial.py      # Perspektif transform, preprocessing & koreksi plat ID
 ├── supabase_client.py   # Koneksi database & storage Supabase
 ├── config.py            # Konfigurasi port COM, kamera, Supabase & server
-├── models/best.pt       # Model YOLO26s deteksi plat nomor Indonesia
+├── models/best.pt       # Model YOLO26s (V4 Augmentasi) deteksi plat nomor Indonesia
 └── run_gate_server.bat  # Launcher cepat (Windows)
 ```
 
